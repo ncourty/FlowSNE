@@ -35,7 +35,7 @@ from torchdr.affinity.entropic import NormalizedStudentAffinity
 from torchdr.utils import to_torch
 
 from .distances import (
-    DriftMode, bounded_direction, randers_distance, randers_distance_indexed,
+    DriftMode, bounded_direction, drift_term, randers_distance, randers_distance_indexed,
     randers_distance_lazy, randers_distance_pairs, randers_knn, rescale_admissible,
 )
 from .flows import mlp_flow, potential_flow, scalar_flow
@@ -114,9 +114,43 @@ class EntropicRandersAffinity(LogAffinity):
         of points): ``omega_scale * psi`` is used as given (default scale 1),
         and making it 1-Lipschitz over the pairs that matter is the caller's
         job; inadmissible pairs get distance 0 (clamped).
-    doubly_stochastic : bool, optional
+    doubly_stochastic : bool or "split", optional
         Sinkhorn-balance to uniform marginals (default True) or leave as a
-        plain row-stochastic softmax (False). See above.
+        plain row-stochastic softmax (False). See above. ``"split"``
+        normalises the two parts of the cost separately: with
+        ``S = (C + C^T)/2`` and ``A = (C - C^T)/2`` (``C`` = the directed
+        cost, power included), the bandwidth is calibrated and Sinkhorn
+        balancing run on ``S`` alone, giving column potentials ``g``; the
+        affinity is then the row softmax of ``g_j - C_ij / tau_i``, i.e.
+        the balanced symmetric affinity tilted row-stochastically by
+        ``exp(-A_ij / tau_i)``. With no drift it is the balanced affinity;
+        with a drift, the density/hub term of the row-stochastic affinity
+        is gone (balanced away on ``S``) but, unlike full balancing, the
+        gradient part of the drift is not absorbed by the potentials.
+        Dense only; rows sum to 1/n, columns do not.
+    gauge_exact : bool, optional
+        Build the kernel from the two parts of the Randers cost separately,
+        ``log K_ij = -||dx||^p / sqrt(tau_i tau_j) - c A_ij`` (``p`` =
+        ``cost_power``, ``A`` the antisymmetric drift term), instead of
+        ``-d_F^p / tau_i``. Raising ``d_F`` to a power and dividing row ``i``
+        by its own ``tau_i`` both multiply ``A`` by an edge-dependent weight,
+        so Sinkhorn balancing no longer absorbs a gradient drift, and the
+        unequal ``tau_i`` leave a balanced affinity asymmetric even without a
+        drift. Here the bandwidth is symmetric and the drift weight ``c`` is
+        one number: balanced, the affinity is symmetric without a drift, and
+        blind to any drift whose ``A`` is a difference of a potential (exact
+        for a linear or quadratic potential, or ``drift_mode="potential"``;
+        up to the trapezoid error of ``A`` otherwise). ``tau`` is calibrated
+        on the drift-free cost, so the perplexity is that of the symmetric
+        affinity; ``c`` (stored as ``drift_weight_``) is the mean over that
+        affinity of ``p ||dx||^(p-1) / sqrt(tau_i tau_j)``, the weight the
+        default kernel gives ``A`` on an average edge, times ``drift_gain``.
+        Default False. Dense only; not with ``drift_mode="frozen"`` (its drift term is not
+        antisymmetric) or ``doubly_stochastic="split"``.
+    drift_gain : float, optional
+        Multiplies ``c`` (``gauge_exact=True`` only). The gauge-exact kernel is
+        positive for any drift, so unlike ``max_omega_norm`` this is not bounded
+        by admissibility. Default 1.
     sinkhorn_iters, sinkhorn_tol : optional
         Sinkhorn iteration budget / early-stop tolerance on the log-domain
         potentials (only used if ``doubly_stochastic=True``). Default 5000:
@@ -168,7 +202,7 @@ class EntropicRandersAffinity(LogAffinity):
         perplexity: Union[float, str] = "auto",
         drift_mode: DriftMode = "averaged",
         max_omega_norm: float = 0.95,
-        doubly_stochastic: bool = True,
+        doubly_stochastic: Union[bool, Literal["split"]] = True,
         cost_power: float = 2.0,
         sinkhorn_iters: int = 5000,
         sinkhorn_tol: float = 1e-9,
@@ -177,6 +211,8 @@ class EntropicRandersAffinity(LogAffinity):
         sparsity: bool = False,
         n_neighbors: Optional[int] = None,
         omega_scale: Optional[float] = None,
+        gauge_exact: bool = False,
+        drift_gain: float = 1.0,
         metric: str = "sqeuclidean",
         device: str = "auto",
         backend: Optional[str] = None,
@@ -192,6 +228,24 @@ class EntropicRandersAffinity(LogAffinity):
             raise NotImplementedError(
                 "[EntropicRandersAffinity] backend='keops' currently requires "
                 "sparsity=True (a lazy dense affinity is not implemented yet)."
+            )
+        if doubly_stochastic == "split" and sparsity:
+            raise NotImplementedError(
+                "[EntropicRandersAffinity] doubly_stochastic='split' is dense only "
+                "(sparsity=False)."
+            )
+        if doubly_stochastic not in (True, False, "split"):
+            raise ValueError(
+                "[EntropicRandersAffinity] doubly_stochastic must be True, False or "
+                f"'split', got {doubly_stochastic!r}."
+            )
+        if drift_gain != 1.0 and not gauge_exact:
+            raise ValueError("[EntropicRandersAffinity] drift_gain needs gauge_exact=True.")
+        if gauge_exact and (sparsity or doubly_stochastic == "split" or drift_mode == "frozen"):
+            raise NotImplementedError(
+                "[EntropicRandersAffinity] gauge_exact=True is dense only (sparsity=False) and "
+                "needs doubly_stochastic=True or False and an antisymmetric drift term "
+                "(drift_mode 'averaged' or 'potential')."
             )
         if metric != "sqeuclidean":
             raise NotImplementedError(
@@ -220,6 +274,8 @@ class EntropicRandersAffinity(LogAffinity):
         self.n_neighbors = n_neighbors
         self.omega_scale = omega_scale
         self.cost_power = cost_power
+        self.gauge_exact = gauge_exact
+        self.drift_gain = drift_gain
 
     def _calibrate_bandwidth(self, C: torch.Tensor, target_perplexity: float) -> torch.Tensor:
         """Per-row bisection for tau such that softmax(-C/tau) has the
@@ -253,6 +309,15 @@ class EntropicRandersAffinity(LogAffinity):
     def _sinkhorn_log(self, log_K: torch.Tensor) -> torch.Tensor:
         """Dense log-domain Sinkhorn to uniform marginals 1/n (``log_K`` has
         -inf where the kernel is zero, e.g. the diagonal). Returns log P."""
+        f, g = self._sinkhorn_potentials(log_K)
+        log_P = log_K + f[:, None] + g[None, :]
+        P = log_P.exp()
+        self._check_marginals(P.sum(1), P.sum(0), log_K.shape[0])
+        return log_P
+
+    def _sinkhorn_potentials(self, log_K: torch.Tensor):
+        """Log-domain Sinkhorn potentials (f, g) with exp(log_K + f_i + g_j)
+        having uniform marginals 1/n."""
         n = log_K.shape[0]
         log_a = -math.log(n)
         f = log_K.new_zeros(n)
@@ -264,10 +329,7 @@ class EntropicRandersAffinity(LogAffinity):
             f = f_new
             if done:
                 break
-        log_P = log_K + f[:, None] + g[None, :]
-        P = log_P.exp()
-        self._check_marginals(P.sum(1), P.sum(0), n)
-        return log_P
+        return f, g
 
     def __call__(self, X, log: bool = False, return_indices: Optional[bool] = None,
                  **kwargs):
@@ -400,20 +462,64 @@ class EntropicRandersAffinity(LogAffinity):
         n = self._get_n_samples(X)
         X, omega_scaled = self._prepare(X, omega)
         device = X.device
-
-        C = randers_distance(X, omega_scaled, mode=self.drift_mode) ** self.cost_power
         diag_mask = torch.eye(n, dtype=torch.bool, device=device)
-        C = C.masked_fill(diag_mask, float("inf"))
 
-        tau = self._calibrate_bandwidth(C, self._target_perplexity(n))
-        c_min = C.min(dim=1, keepdim=True).values
-        log_K = (-(C - c_min) / tau.unsqueeze(1)).masked_fill(diag_mask, -math.inf)
+        if self.gauge_exact:
+            log_K = self._gauge_exact_log_kernel(X, omega_scaled, diag_mask)
+        else:
+            C = randers_distance(X, omega_scaled, mode=self.drift_mode) ** self.cost_power
+            C = C.masked_fill(diag_mask, float("inf"))
+
+            if self.doubly_stochastic == "split":
+                return self._split_log_affinity(C, diag_mask)
+
+            tau = self._calibrate_bandwidth(C, self._target_perplexity(n))
+            c_min = C.min(dim=1, keepdim=True).values
+            log_K = (-(C - c_min) / tau.unsqueeze(1)).masked_fill(diag_mask, -math.inf)
 
         if self.doubly_stochastic:
             log_P = self._sinkhorn_log(log_K)
         else:
             log_P = log_K - torch.logsumexp(log_K, dim=1, keepdim=True) - math.log(n)
 
+        return log_P.clamp_min(math.log(1e-300))
+
+    def _gauge_exact_log_kernel(self, X: torch.Tensor, omega_scaled: torch.Tensor,
+                                diag_mask: torch.Tensor) -> torch.Tensor:
+        """``-||dx||^p / sqrt(tau_i tau_j) - c A_ij`` (``gauge_exact=True``),
+        -inf on the diagonal: a symmetric kernel times ``exp(-c A)``."""
+        p = self.cost_power
+        S = randers_distance(X, torch.zeros_like(X))  # Euclidean distances
+        S = 0.5 * (S + S.T)                           # symmetric to the last bit
+        Sp = (S ** p).masked_fill(diag_mask, float("inf"))
+        tau = self._calibrate_bandwidth(Sp, self._target_perplexity(X.shape[0]))
+        inv = (tau[:, None] * tau[None, :]).rsqrt()
+        log_S = (-Sp * inv).masked_fill(diag_mask, -math.inf)
+        w = (p * S.clamp_min(1e-12) ** (p - 1) * inv).masked_fill(diag_mask, 0.0)
+        self.tau_ = tau
+        self.drift_weight_ = self.drift_gain * float((torch.softmax(log_S, dim=1) * w).sum(1).mean())
+        A = drift_term(X, omega_scaled, mode=self.drift_mode)
+        return (log_S - self.drift_weight_ * A).masked_fill(diag_mask, -math.inf)
+
+    def _split_log_affinity(self, C: torch.Tensor, diag_mask: torch.Tensor) -> torch.Tensor:
+        """Balanced on the symmetric part of the cost, row-stochastic on the
+        antisymmetric part (``doubly_stochastic="split"``)."""
+        n = C.shape[0]
+        S = 0.5 * (C + C.T)  # +inf on the diagonal stays +inf
+        tau = self._calibrate_bandwidth(S, self._target_perplexity(n)).unsqueeze(1)
+        s_min = S.min(dim=1, keepdim=True).values
+        log_Ks = (-(S - s_min) / tau).masked_fill(diag_mask, -math.inf)
+        f, g = self._sinkhorn_potentials(log_Ks)
+        Ps = (log_Ks + f[:, None] + g[None, :]).exp()
+        self._check_marginals(Ps.sum(1), Ps.sum(0), n)
+        self.tau_ = tau.squeeze(1)
+        self.col_potential_ = g
+        # S + A = C: the tilt by exp(-A/tau) of the balanced kernel, row-normalised
+        # (the row potential f cancels in the row normalisation)
+        log_K = (g[None, :] - (C - s_min) / tau).masked_fill(diag_mask, -math.inf)
+        log_P = log_K - torch.logsumexp(log_K, dim=1, keepdim=True) - math.log(n)
+        P = log_P.exp()
+        self.col_sums_ = P.sum(0) * n  # in-degree: 1 everywhere iff no drift
         return log_P.clamp_min(math.log(1e-300))
 
 
@@ -525,11 +631,18 @@ class RandersAffinity(NormalizedStudentAffinity):
         compile: bool = False,
         _pre_processed: bool = False,
         stream_bound: Literal["lipschitz", "global"] = "global",
+        output_norm: Literal["global", "row", "split"] = "global",
+        split_sinkhorn_iters: int = 20,
     ):
         if backend not in (None, "keops"):
             raise ValueError(
                 f"[RandersAffinity] backend must be None or 'keops', got {backend!r}."
             )
+        if output_norm not in ("global", "row", "split"):
+            raise ValueError(f"[RandersAffinity] output_norm must be 'global', 'row' or 'split', "
+                             f"got {output_norm!r}.")
+        if output_norm != "global" and backend is not None:
+            raise NotImplementedError("[RandersAffinity] output_norm='row'/'split' is dense only.")
         super().__init__(
             degrees_of_freedom=degrees_of_freedom, metric="sqeuclidean",
             zero_diag=zero_diag, device=device, backend=backend, verbose=verbose,
@@ -550,6 +663,9 @@ class RandersAffinity(NormalizedStudentAffinity):
             raise ValueError(f"[RandersAffinity] stream_bound must be 'lipschitz' or 'global', "
                              f"got {stream_bound!r}.")
         self.stream_bound = stream_bound
+        self.output_norm = output_norm
+        self.split_sinkhorn_iters = split_sinkhorn_iters
+        self._h_warm = None
         self.n_components = n_components
         self.drift_mode = drift_mode
         # what the distance functions are called with: the stream mode is a
@@ -685,6 +801,37 @@ class RandersAffinity(NormalizedStudentAffinity):
         nu = self.degrees_of_freedom
         return -0.5 * (nu + 1) * (C / nu + 1).log()
 
+    def _log_q_rows(self, Z: torch.Tensor) -> torch.Tensor:
+        """Dense log Q for ``output_norm="row"`` / ``"split"``: the Randers
+        Student log-kernel L (whose symmetric and antisymmetric parts are the
+        symmetric Student factor and the tilt), row-normalised to 1/n, plus,
+        for "split", column potentials h from Sinkhorn-balancing the symmetric
+        part (L + L^T)/2 to uniform marginals -- the mirror of the input
+        ``doubly_stochastic="split"``. Sinkhorn is unrolled
+        (``split_sinkhorn_iters`` steps, warm-started from the previous call)
+        so the gradient flows through h."""
+        n = Z.shape[0]
+        L = self._log_kernel(self._cost(Z, self._field(Z)))
+        diag = torch.eye(n, dtype=torch.bool, device=Z.device)
+        L = L.masked_fill(diag, -1e4)  # finite: 0 * L stays 0 on the diagonal
+        if self.output_norm == "split":
+            Ls = 0.5 * (L + L.T)
+            log_a = -math.log(n)
+            h = (Z.new_zeros(n) if self._h_warm is None or self._h_warm.shape[0] != n
+                 else self._h_warm.to(Z))
+            for _ in range(self.split_sinkhorn_iters):
+                f = log_a - torch.logsumexp(Ls + h[None, :], dim=1)
+                h = log_a - torch.logsumexp(Ls + f[:, None], dim=0)
+            self._h_warm = h.detach()
+            L = L + h[None, :]
+        return L, torch.logsumexp(L, dim=1) + math.log(n)  # log Q = L - log_norm[:, None]
+
+    def _compute_log_affinity(self, X: torch.Tensor):
+        if self.output_norm == "global":
+            return super()._compute_log_affinity(X)
+        L, log_norm = self._log_q_rows(X)
+        return L - log_norm[:, None]
+
     def cross_entropy(self, Z: torch.Tensor, P: torch.Tensor,
                       indices: Optional[torch.Tensor] = None,
                       exaggeration: float = 1.0) -> torch.Tensor:
@@ -700,6 +847,11 @@ class RandersAffinity(NormalizedStudentAffinity):
         ``exaggeration`` multiplies the attraction term only (early
         exaggeration); 1 gives the cross-entropy itself.
         """
+        if self.output_norm != "global":
+            if indices is not None:
+                raise NotImplementedError("[RandersAffinity] output_norm='row'/'split' needs a dense P.")
+            L, log_norm = self._log_q_rows(Z)
+            return -exaggeration * (P * L).sum() + (P.sum(1) * log_norm).sum()
         if self.normalization_dim not in ((0, 1), (1, 0)):
             raise NotImplementedError(
                 "[RandersAffinity] cross_entropy assumes normalization_dim=(0, 1)."

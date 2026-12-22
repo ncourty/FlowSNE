@@ -70,7 +70,7 @@ TABLE_TEX = os.path.join(ROOT, "article", "ICML_FlowSNE", "tables", "single_cell
 def run_pancreas(seed, iters=3000, quick=False, dataset="pancreas_full"):
     cuda = torch.cuda.is_available()
     device = torch.device("cuda" if cuda else "cpu")
-    dtype = torch.float32 if cuda else torch.float64
+    dtype = torch.float64
     D = fec.load_dataset(dataset, seed, quick)
     X, om = D["X"], D["omega"]
     n = len(X)

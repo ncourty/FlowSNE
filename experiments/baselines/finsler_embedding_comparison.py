@@ -109,6 +109,8 @@ def load_dataset(name, seed, quick=False):
         return dict(X=X, omega=om, color=t, tan_dim=2)
     if name == "cycle":
         return noisy_cycle(seed, n=300 if quick else 1500)
+    if name == "counter":
+        return counter_rings(seed, n=300 if quick else 1500)
     if name in ("pancreas", "pancreas_full"):
         from pancreas_data import load
         sub = 40 if quick else (None if name == "pancreas_full" else 150)
@@ -167,6 +169,50 @@ def noisy_cycle(seed, n=1500):
     om = om0 + CYCLE_NOISE_V * vs / np.sqrt(CYCLE_DIM) * rng.standard_normal(om0.shape)
     return dict(X=X, omega=om, color=phase, branch=branch, tan_dim=2, U=U, V_latent=V,
                 X_clean=X0, omega_clean=om0)
+
+
+COUNTER_DELTA, COUNTER_RADIAL = 0.0, 0.04
+
+
+def counter_rings(seed, n=1500, delta=None):
+    """Two rings at nearly the same place, travelled in OPPOSITE directions: 3-D
+    latent (cos t, sin t, s delta) + radial noise, s = +-1, velocity s (-sin t,
+    cos t, 0) with speed 1 + 0.6 cos t (same profile on both); lifted to R^50 and
+    noised exactly as the noisy cycle (same map on the first two latent
+    coordinates, z added linearly). The rings are closer than the point spacing
+    across them, so Euclidean neighbourhoods mix them; only the direction tells
+    them apart. Metrics use the clean latent, per ring (``ring``)."""
+    from sklearn.neighbors import NearestNeighbors
+    delta = COUNTER_DELTA if delta is None else delta
+    frng = np.random.default_rng(1234)
+    W = frng.standard_normal((CYCLE_FEATURES, 2)) * 1.2
+    b = frng.uniform(0, 2 * np.pi, CYCLE_FEATURES)
+    Q = np.linalg.qr(frng.standard_normal((CYCLE_DIM, 3 + CYCLE_FEATURES)))[0]
+    rng = np.random.default_rng(seed)
+    ring = np.r_[np.zeros(n // 2, int), np.ones(n - n // 2, int)]
+    sgn = np.where(ring == 0, 1.0, -1.0)
+    t = rng.uniform(0, 2 * np.pi, n)
+    r = 1 + COUNTER_RADIAL * rng.standard_normal(n)
+    U2 = np.stack([r * np.cos(t), r * np.sin(t)], 1)
+    speed = 1 + 0.6 * np.cos(t)
+    V2 = sgn[:, None] * speed[:, None] * np.stack([-np.sin(t), np.cos(t)], 1)
+    arg = U2 @ W.T + b
+    F = np.concatenate([U2, sgn[:, None] * delta, 0.5 * np.sin(arg)], 1)
+    JV = np.concatenate([V2, np.zeros((n, 1)), 0.5 * np.cos(arg) * (V2 @ W.T)], 1)
+    X0, om0 = F @ Q.T, JV @ Q.T
+    d10 = np.median(NearestNeighbors(n_neighbors=11).fit(X0).kneighbors(X0)[0][:, 10])
+    X = X0 + CYCLE_NOISE_X * d10 / np.sqrt(CYCLE_DIM) * rng.standard_normal(X0.shape)
+    vs = np.median(np.linalg.norm(om0, axis=1))
+    om = om0 + CYCLE_NOISE_V * vs / np.sqrt(CYCLE_DIM) * rng.standard_normal(om0.shape)
+    return dict(X=X, omega=om, color=t / (2 * np.pi), ring=ring, tan_dim=2, U=U2, V_latent=V2,
+                X_clean=X0, omega_clean=om0)
+
+
+def ring_purity(Z, ring, k=10):
+    """Mean fraction of each point's k nearest neighbours (Euclidean, in Z) on its own ring."""
+    from sklearn.neighbors import NearestNeighbors
+    idx = NearestNeighbors(n_neighbors=k + 1).fit(Z).kneighbors(Z, return_distance=False)[:, 1:]
+    return float((ring[idx] == ring[:, None]).mean())
 
 
 # ===========================================================================
@@ -257,7 +303,12 @@ def output_omega(method, drift):
 
 def evaluate(D, Z, drift, method=None):
     from scipy.stats import spearmanr
-    if "U" in D:   # synthetic with a known latent: push the clean latent velocity forward
+    if "ring" in D:   # counter-rotating rings: push forward within each ring (1-D latent curve)
+        ref = np.zeros_like(Z)
+        for g in np.unique(D["ring"]):
+            m = D["ring"] == g
+            ref[m] = pushforward(D["U"][m], Z[m], D["V_latent"][m], 1)
+    elif "U" in D:   # synthetic with a known latent: push the clean latent velocity forward
         ref = pushforward(D["U"], Z, D["V_latent"], 2)
     else:
         ref = pushforward(D["X"], Z, D["omega"], D["tan_dim"])
@@ -270,6 +321,8 @@ def evaluate(D, Z, drift, method=None):
     if method is not None:
         out["knn_dir"] = directed_knn_preservation(D["X"], D["omega"], Z,
                                                    output_omega(method, drift))
+    if "ring" in D:
+        out["ring_purity"] = ring_purity(Z, D["ring"])
     if "T" in D:
         out["cos_scvelo"] = float(_cos(drift, scvelo_projection(D["T"], Z)).mean())
         out["pt_align"] = float(_cos(drift, local_gradient(Z, D["pseudotime"])).mean())
@@ -522,6 +575,97 @@ def run_ws(dataset, seed, iters=3000):
         np.savez_compressed(nf, **saved)
 
 
+def run_split(dataset, seed):
+    """FlowSNE on the SPLIT input affinity (balanced on the symmetric part of
+    the cost, row-stochastic tilt by the antisymmetric part), merged into the
+    result files as ``sym_split``, ``flowsne_split_joint`` (PCA start, as the
+    other joint rows) and ``flowsne_split_driftonly`` (on ``sym_split``)."""
+    from sklearn.decomposition import PCA
+    D = load_dataset(dataset, seed)
+    X, om = D["X"], D["omega"]
+    Xt, omt = torch.tensor(X, dtype=DT), torch.tensor(om, dtype=DT)
+    init_np = PCA(n_components=2, random_state=seed).fit_transform(X)
+    tag = f"{dataset}_seed{seed}"
+    jf, nf = os.path.join(RES, tag + ".json"), os.path.join(RES, tag + ".npz")
+    out, saved = json.load(open(jf)), dict(np.load(nf))
+
+    def record(name, Z, F, secs, loss=None):
+        r = dict(method=name, secs=secs, **({} if loss is None else dict(loss=loss)),
+                 **evaluate(D, Z, F, name))
+        out["runs"] = [q for q in out["runs"] if q["method"] != name] + [r]
+        saved[name], saved[name + "_drift"] = Z, F
+        print(f"[{dataset} s{seed}] {name:24s} " + " ".join(
+            f"{k}={v:.3f}" for k, v in r.items() if isinstance(v, float) and k != "secs")
+            + f"  ({secs:.0f}s)", flush=True)
+        json.dump(out, open(jf, "w"), indent=1)
+        np.savez_compressed(nf, **saved)
+
+    aff_in = EntropicRandersAffinity(omega=omt, max_omega_norm=RHO, doubly_stochastic="split")
+    P = aff_in(Xt).detach()
+    cs = aff_in.col_sums_.numpy()
+    print(f"[{dataset} s{seed}] split in-degree q1/50/99 " + " ".join(f"{q:.2f}" for q in
+          np.percentile(cs, [1, 50, 99])) + f", top-1% mass {np.sort(cs)[-len(cs) // 100:].sum() / len(cs):.3f}",
+          flush=True)
+    t0 = time.time()
+    sym = NormalizedStudentAffinity(degrees_of_freedom=1, zero_diag=True, normalization_dim=(0, 1))
+    Zs = fit_matcher(sym, P, init_np, AffinityMatcher, seed, 1500, 0.1).detach()
+    record("sym_split", Zs.numpy(), np.zeros_like(Zs.numpy()), time.time() - t0)
+    for how in ("joint", "driftonly"):
+        torch.manual_seed(seed)
+        aff = RandersAffinity(n_components=2, flow=input_std_norm_flow(2, hidden_dim=32),
+                              degrees_of_freedom=1.0).double()
+        t0 = time.time()
+        if how == "joint":
+            Z = fit_matcher(aff, P, init_np, JointAffinityMatcher, seed, 3000, 0.03)
+        else:
+            Z = fit_drift_only(aff, P, Zs, seed=seed, max_iter=1500, lr=0.05)
+        Z = Z.detach()
+        with torch.no_grad():
+            loss = cross_entropy_loss(P, aff(Z, log=True), log=True).item()
+            F = -aff.omega_at(Z).numpy()
+        record(f"flowsne_split_{how}", Z.numpy(), F, time.time() - t0, loss)
+
+
+def run_split_out(dataset, seed, out_norm):
+    """Split input affinity with a matching output: ``RandersAffinity(
+    output_norm="row" | "split")`` (row-normalised Randers Student kernel; "split"
+    adds column potentials from balancing its symmetric part). Rows
+    ``flowsne_split_{joint,driftonly}_out{out_norm}``; drift-only on the stored
+    ``sym_split`` layout (run ``run-split`` first)."""
+    from sklearn.decomposition import PCA
+    D = load_dataset(dataset, seed)
+    X, om = D["X"], D["omega"]
+    Xt, omt = torch.tensor(X, dtype=DT), torch.tensor(om, dtype=DT)
+    init_np = PCA(n_components=2, random_state=seed).fit_transform(X)
+    tag = f"{dataset}_seed{seed}"
+    jf, nf = os.path.join(RES, tag + ".json"), os.path.join(RES, tag + ".npz")
+    P = EntropicRandersAffinity(omega=omt, max_omega_norm=RHO, doubly_stochastic="split")(Xt).detach()
+    for how in ("joint", "driftonly"):
+        torch.manual_seed(seed)
+        aff = RandersAffinity(n_components=2, flow=input_std_norm_flow(2, hidden_dim=32),
+                              degrees_of_freedom=1.0, output_norm=out_norm).double()
+        t0 = time.time()
+        if how == "joint":
+            Z = fit_matcher(aff, P, init_np, JointAffinityMatcher, seed, 3000, 0.03)
+        else:
+            Zs = torch.tensor(dict(np.load(nf))["sym_split"], dtype=DT)
+            Z = fit_drift_only(aff, P, Zs, seed=seed, max_iter=1500, lr=0.05)
+        Z = Z.detach()
+        with torch.no_grad():
+            loss = aff.cross_entropy(Z, P).item()
+            F = -aff.omega_at(Z).numpy()
+        name = f"flowsne_split_{how}_out{out_norm}"
+        r = dict(method=name, secs=time.time() - t0, loss=loss, **evaluate(D, Z.numpy(), F, name))
+        out, saved = json.load(open(jf)), dict(np.load(nf))   # re-read: other writers
+        out["runs"] = [q for q in out["runs"] if q["method"] != name] + [r]
+        saved[name], saved[name + "_drift"] = Z.numpy(), F
+        print(f"[{dataset} s{seed}] {name:30s} " + " ".join(
+            f"{k}={v:.3f}" for k, v in r.items() if isinstance(v, float) and k != "secs")
+            + f"  ({r['secs']:.0f}s)", flush=True)
+        json.dump(out, open(jf, "w"), indent=1)
+        np.savez_compressed(nf, **saved)
+
+
 def run_theirs(dataset, seed):
     """Debaussart-Joniec et al.'s estimator only (seconds), merged into the result
     files: on Isomap, on W's eigenvectors, and on the symmetric / Finsler MDS /
@@ -686,7 +830,7 @@ def _figure():
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["run", "run-finsler", "run-perp", "run-theirs", "run-ws", "report", "report-extra"])
+    ap.add_argument("cmd", choices=["run", "run-finsler", "run-perp", "run-theirs", "run-ws", "run-split", "run-split-out", "report", "report-extra"])
     ap.add_argument("--dataset", default="sphere")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--threads", type=int, default=0)
@@ -695,6 +839,7 @@ if __name__ == "__main__":
                     help="run-finsler: subset of sym, finsler_mds, finsler_tsne")
     ap.add_argument("--perplexity", type=float, default=None)
     ap.add_argument("--key", default="rs", choices=["ds", "rs"])
+    ap.add_argument("--out-norm", default="row", choices=["row", "split"])
     a = ap.parse_args()
     if a.threads:
         torch.set_num_threads(a.threads)
@@ -704,6 +849,10 @@ if __name__ == "__main__":
         run_perp(a.dataset, a.seed, a.perplexity, a.key, a.quick)
     elif a.cmd == "run-ws":
         run_ws(a.dataset, a.seed)
+    elif a.cmd == "run-split":
+        run_split(a.dataset, a.seed)
+    elif a.cmd == "run-split-out":
+        run_split_out(a.dataset, a.seed, a.out_norm)
     elif a.cmd == "report-extra":
         report_extra()
     elif a.cmd == "run-theirs":

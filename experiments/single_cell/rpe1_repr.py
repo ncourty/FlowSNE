@@ -56,7 +56,7 @@ sys.path.insert(0, HERE)
 
 from flowsne import EntropicRandersAffinity, RandersAffinity, fit_embedding, randers_knn  # noqa: E402
 from flowsne.flows import input_std_norm_flow, mlp_flow  # noqa: E402
-from gastrulation_hodge import edge_flow, edges_from_knn  # noqa: E402
+from gastrulation_hodge import edge_flow, edges_from_knn, hodge, incidence  # noqa: E402
 from gastrulation_markov import chain_from_rows  # noqa: E402
 from gastrulation_repr import chain, knn, project_velocity  # noqa: E402
 from rpe1_circulation import build_loops, stats  # noqa: E402
@@ -80,6 +80,14 @@ def main():
     ap.add_argument("--lr-schedule", choices=["constant", "cosine"], default="cosine")
     ap.add_argument("--balanced", action="store_true",
                     help="balanced (Sinkhorn) input affinities, dense, instead of row-stochastic sparse")
+    ap.add_argument("--split", action="store_true",
+                    help="split input affinities, dense: balanced on the symmetric part of the cost, "
+                         "row-stochastic on the antisymmetric part")
+    ap.add_argument("--gauge-exact", action="store_true",
+                    help="with --balanced: EntropicRandersAffinity(gauge_exact=True)")
+    ap.add_argument("--device", default="cpu", help="where the fits run (cpu, cuda), input affinities included; "
+                    "not mps: ~4%% of the loss evaluations came back wrong there (torch 2.9.1)")
+    ap.add_argument("--dtype", choices=["float32", "float64"], default="float32")
     ap.add_argument("--rho-in", type=float, default=0.95, help="input drift norm bound")
     ap.add_argument("--rho-out", type=float, default=0.95, help="output (fitted) drift norm bound")
     ap.add_argument("--flow-lr", type=float, default=None, help="the flow's own learning rate (default: --lr)")
@@ -95,10 +103,11 @@ def main():
     theta = TWO_PI * pos
     seam = (pos < 1 / 12) | (pos >= 11 / 12)
     n, k = len(X), a.k_chain
-    dt = torch.float32
+    dt = getattr(torch, a.dtype)
     settings = dict(iters=a.iters, lr=a.lr, exaggeration=a.exaggeration,
                     exaggeration_iters=a.exaggeration_iters, lr_schedule=a.lr_schedule,
-                    balanced=a.balanced, rho_in=a.rho_in, rho_out=a.rho_out, flow_lr=a.flow_lr)
+                    balanced=a.balanced, split=a.split or None, gauge_exact=a.gauge_exact or None,
+                    dtype=None if a.dtype == "float32" else a.dtype, rho_in=a.rho_in, rho_out=a.rho_out, flow_lr=a.flow_lr)
     settings = {k: v for k, v in settings.items() if v is not None}   # unset options: older dirs stay valid
     sfile = os.path.join(res, "fit_settings.json")
     if os.path.exists(sfile) and json.load(open(sfile)) != settings:
@@ -106,7 +115,7 @@ def main():
                          "use another --tag")
     json.dump(settings, open(sfile, "w"), indent=1)
     out = dict(args=vars(a), n=n, seam_cells=int(seam.sum()), scores={}, circulation={}, fits={},
-               knn={}, omega={})
+               knn={}, omega={}, grad_share={})
     nnX = knn(X, 10)
 
     def knn_pres(Z):
@@ -133,19 +142,28 @@ def main():
     def circulation(name, seed, Z, F):
         E = edges_from_knn(knn(Z, 30))
         loops = build_loops(Z, pos, E, a.n_loops, 12, rng)
-        mean, frac, _ = stats(loops, edge_flow(Z, F, E), 12)
+        f = edge_flow(Z, F, E)
+        mean, frac, _ = stats(loops, f, 12)
+        g = hodge(incidence(E, n), f)[1]
+        out["grad_share"].setdefault(name, {})[f"seed{seed}"] = float((g ** 2).sum() / (f ** 2).sum())
         out["circulation"].setdefault(name, {})[f"seed{seed}"] = dict(mean=mean, frac_pos=frac)
         out["knn"].setdefault(name, {})[f"seed{seed}"] = knn_pres(Z)
 
     pcs = np.linalg.svd(X - X.mean(0), full_matrices=False)[2]
-    Xt = torch.tensor(X, dtype=dt)
-    kw = dict(doubly_stochastic=a.balanced, sparsity=not a.balanced, perplexity=math.sqrt(n),
-              max_omega_norm=a.rho_in)
+    Xt = torch.tensor(X, dtype=dt, device=a.device if a.device.startswith("cuda") else "cpu")
+    if a.gauge_exact and not a.balanced:
+        raise SystemExit("--gauge-exact needs --balanced")
+    if a.balanced and a.split:
+        raise SystemExit("--balanced and --split are exclusive")
+    dense = a.balanced or a.split
+    norm = "split" if a.split else ("balanced" if a.balanced else "row-stochastic")
+    kw = dict(doubly_stochastic="split" if a.split else a.balanced, sparsity=not dense, perplexity=math.sqrt(n),
+              max_omega_norm=a.rho_in, gauge_exact=a.gauge_exact)
 
     def inaff(omega):
         t0 = time.time()
         r = EntropicRandersAffinity(omega=omega, **kw)(Xt)
-        print(f"  input affinity ({'balanced' if a.balanced else 'row-stochastic'}) in {time.time() - t0:.0f}s",
+        print(f"  input affinity ({norm}) in {time.time() - t0:.0f}s",
               flush=True)
         return (r, None) if torch.is_tensor(r) else r
 
@@ -162,10 +180,13 @@ def main():
         else:
             t0, hist = time.time(), []
             init = torch.tensor((X - X.mean(0)) @ pcs[:dim].T, dtype=dt)
-            Z = fit_embedding(aff, P, init, indices=idx, max_iter=a.iters, lr=a.lr, seed=seed,
+            aff = aff.to(a.device)
+            Z = fit_embedding(aff, P.to(a.device), init.to(a.device),
+                              indices=None if idx is None else idx.to(a.device), max_iter=a.iters, lr=a.lr, seed=seed,
                               train_flow=train_flow, history=hist, log_every=500,
                               lr_schedule=a.lr_schedule, early_exaggeration=a.exaggeration,
-                              exaggeration_iters=a.exaggeration_iters, flow_lr=a.flow_lr)
+                              exaggeration_iters=a.exaggeration_iters, flow_lr=a.flow_lr).cpu()
+            aff = aff.cpu()
             np.save(zf, Z.numpy())
             torch.save(aff.flow.state_dict(), ff)
             out["fits"][f"{name}_s{seed}"] = [v for _, v in hist]
@@ -229,12 +250,14 @@ def write_report(out, res):
          "the field switched off. Mean ± std over seeds.", "",
          "| representation | " + " | ".join(f"s={s}" for s in steps) + " | "
          + " | ".join(f"s={s}, seam" for s in steps)
-         + f" | s={steps[-1]}, late M | s={steps[-1]}, early G1 | circulation | 10-NN | \\|ω\\| q10/50/90 |",
-         "|---|" + "---|" * (2 * len(steps) + 5)]
+         + f" | s={steps[-1]}, late M | s={steps[-1]}, early G1 | circulation | grad share | 10-NN | \\|ω\\| q10/50/90 |",
+         "|---|" + "---|" * (2 * len(steps) + 6)]
     for nm, by in out["scores"].items():
         rs = list(by.values())
         circ = out["circulation"].get(nm)
         c = _agg([v["mean"] for v in circ.values()]) if circ else "–"
+        gs = out.get("grad_share", {}).get(nm)
+        gs = _agg(list(gs.values())).lstrip("+") if gs else "–"
         kn = out.get("knn", {}).get(nm)
         kn = _agg(list(kn.values())) if kn else "–"
         om = out.get("omega", {}).get(nm)
@@ -243,7 +266,7 @@ def write_report(out, res):
         L.append(f"| {nm} | " + " | ".join(_agg([r[f'adv_s{s}'] for r in rs]) for s in steps) + " | "
                  + " | ".join(_agg([r[f'adv_s{s}_seam'] for r in rs]) for s in steps)
                  + f" | {_agg([r.get(f'adv_s{s_last}_M', float('nan')) for r in rs])}"
-                 + f" | {_agg([r.get(f'adv_s{s_last}_G1', float('nan')) for r in rs])} | {c} | {kn} | {om} |")
+                 + f" | {_agg([r.get(f'adv_s{s_last}_G1', float('nan')) for r in rs])} | {c} | {gs} | {kn} | {om} |")
     open(os.path.join(res, "REPR.md"), "w", encoding="utf-8").write("\n".join(L) + "\n")
     print("wrote", os.path.join(res, "REPR.md"))
 

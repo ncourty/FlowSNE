@@ -14,10 +14,14 @@ accurate as x and y get close:
 
 - ``averaged``: averages omega at both endpoints x and y.
       bdF(x->y) = ||y-x|| + ((omega(x)+omega(y))/2)^T (y-x)
-  One order more accurate: error is O((L^2 + L2) * r^3), L2 a bound on
-  omega's second derivative -- exact whenever omega is affine (not just
-  constant), since the trapezoidal rule integrates linear functions
-  exactly. Costs nothing extra: both endpoints' omega values are already
+  One order more accurate: error is at most (L2 / 12 + Lc^2) * r^3 when
+  Lc * r <= (1 - rho) / (1 + rho), with rho = sup ||omega||, L2 a bound on
+  omega's second derivative and Lc one on its curl grad(omega) -
+  grad(omega)^T (beyond that range a detour with the drift can be much
+  shorter than the segment). When omega is affine this is exactly the length
+  of the straight segment (the trapezoidal rule integrates linear functions
+  exactly), which is d_F itself only if omega is also curl-free. Costs
+  nothing extra: both endpoints' omega values are already
   available (given per-point on the input side, cheap to evaluate anywhere
   for a network on the output side).
 
@@ -45,6 +49,10 @@ import torch
 
 DriftMode = Literal["frozen", "averaged", "potential"]
 
+# Up to this dimension ``randers_distance`` sums over coordinate differences
+# instead of expanding squares and matrix products (see its docstring).
+_COORDINATEWISE_MAX_DIM = 16
+
 
 def _phi(omega_field: torch.Tensor) -> torch.Tensor:
     """The potential, flattened to (n,) (``mode="potential"``)."""
@@ -66,7 +74,7 @@ def drift_term(
 ) -> torch.Tensor:
     """The omega^T (z_j - z_i) term of the Randers distance, computed
     from (n, n) matrix products only (never the (n, n, d) difference
-    tensor). With ``M = omega_field @ Z.T`` and ``s_i = omega_i . z_i``:
+    tensor; ``randers_distance`` uses it in high dimension only). With ``M = omega_field @ Z.T`` and ``s_i = omega_i . z_i``:
 
     - frozen:   (z_j - z_i) . omega_i                 = M_ij - s_i
     - averaged: (z_j - z_i) . (omega_i + omega_j) / 2 = (M_ij - M_ji + s_j - s_i) / 2
@@ -100,6 +108,23 @@ def drift_term(
     raise ValueError(f"mode must be 'frozen', 'averaged' or 'potential', got {mode!r}")
 
 
+def _coordinatewise_parts(Z: torch.Tensor, omega_field: torch.Tensor, mode: DriftMode, eps: float):
+    """``||z_j - z_i||`` and the drift term, summed over coordinate differences."""
+    sqdist = Z.new_zeros(Z.shape[0], Z.shape[0])
+    drift = drift_term(Z, omega_field, mode=mode) if mode == "potential" else torch.zeros_like(sqdist)
+    for k in range(Z.shape[1]):
+        dz = Z[None, :, k] - Z[:, None, k]
+        sqdist = sqdist + dz * dz
+        w = omega_field[:, k] if mode != "potential" else None
+        if mode == "averaged":
+            drift = drift + 0.5 * (w[None, :] + w[:, None]) * dz
+        elif mode == "frozen":
+            drift = drift + w[:, None] * dz
+        elif mode != "potential":
+            raise ValueError(f"mode must be 'frozen', 'averaged' or 'potential', got {mode!r}")
+    return torch.sqrt(sqdist + eps), drift
+
+
 def randers_distance(
     Z: torch.Tensor,
     omega_field: torch.Tensor,
@@ -108,14 +133,23 @@ def randers_distance(
 ) -> torch.Tensor:
     """Dense pairwise Randers distance matrix d_F(z_i -> z_j), shape (n, n).
 
-    Not symmetric in general. O(n^2) memory: the squared Euclidean part is
-    expanded as |z_i|^2 + |z_j|^2 - 2 z_i.z_j, clamped at 0 (the expansion
-    can go slightly negative from cancellation), with its diagonal zeroed
-    explicitly (cancellation leaves an O(machine-eps * |z|^2) residue
-    there otherwise). ``eps`` inside the square root keeps the gradient
-    finite at the (exactly zero) diagonal, where a plain ``.norm()`` has a
-    well-defined forward value but a 0/0 gradient.
+    Not symmetric in general. ``eps`` inside the square root keeps the
+    gradient finite at the (exactly zero) diagonal, where a plain ``.norm()``
+    has a well-defined forward value but a 0/0 gradient.
+
+    In low dimension (embeddings) the coordinate differences are summed one
+    coordinate at a time. In high dimension (data) the squared Euclidean part
+    is expanded as |z_i|^2 + |z_j|^2 - 2 z_i.z_j, clamped at 0, with its
+    diagonal zeroed explicitly, which needs O(n^2) memory whatever the
+    dimension. The expansion loses the distance of close points to
+    cancellation: in float32, at a layout radius of ~25, two points 4e-3
+    apart could get a norm of ~0 next to a non-zero drift term, hence a
+    gradient ~1e4 times too large that derailed joint fits (never the
+    symmetric or frozen-layout ones, nor float64 / KeOps).
     """
+    if Z.shape[1] <= _COORDINATEWISE_MAX_DIM:
+        norm, drift = _coordinatewise_parts(Z, omega_field, mode, eps)
+        return (norm + drift).clamp_min(0.0)
     n = Z.shape[0]
     sq = (Z * Z).sum(-1)
     sqdist = (sq.unsqueeze(1) + sq.unsqueeze(0) - 2.0 * (Z @ Z.T)).clamp_min(0.0)
